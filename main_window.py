@@ -1,4 +1,5 @@
 import os
+import re
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QPushButton, QTextEdit,
     QFileDialog, QLabel, QMessageBox, QTableWidget,
@@ -38,6 +39,8 @@ class HardhatGUI(QWidget):
         btn_gen = QPushButton("③ 生成 deploy.ts")
         btn_node = QPushButton("④ 启动 hardhat node")
         btn_deploy = QPushButton("⑤ 部署合约")
+        btn_extract_abi = QPushButton("⑥ 提取 ABI 文件")
+        btn_gen_go = QPushButton("⑦ 生成 Go 绑定代码")
 
         main_layout.addWidget(self.dir_label)
         main_layout.addWidget(btn_select)
@@ -45,6 +48,8 @@ class HardhatGUI(QWidget):
         main_layout.addWidget(btn_gen)
         main_layout.addWidget(btn_node)
         main_layout.addWidget(btn_deploy)
+        main_layout.addWidget(btn_extract_abi)
+        main_layout.addWidget(btn_gen_go)
         main_layout.addWidget(self.log)
 
         # 第二个标签页：账户表格
@@ -88,6 +93,8 @@ class HardhatGUI(QWidget):
         btn_gen.clicked.connect(self.gen_deploy)
         btn_node.clicked.connect(self.start_node)
         btn_deploy.clicked.connect(self.deploy)
+        btn_extract_abi.clicked.connect(self.extract_abi)
+        btn_gen_go.clicked.connect(self.generate_go_bindings)
 
         self.project_dir = None
         self.node_started = False
@@ -184,6 +191,113 @@ class HardhatGUI(QWidget):
             self.append_log("✔ 部署脚本已启动（正在监控...）")
         except Exception as e:
             self.show_error(str(e))
+
+    def extract_abi(self):
+        """提取 ABI 文件"""
+        if not self.project_dir:
+            return QMessageBox.warning(self, "错误", "请先选择项目目录")
+
+        artifacts_dir = os.path.join(self.project_dir, "artifacts", "contracts")
+        if not os.path.exists(artifacts_dir):
+            return QMessageBox.warning(self, "错误", "未找到 artifacts 目录，请先编译合约")
+
+        try:
+            import json
+            extracted_count = 0
+
+            # 遍历 artifacts/contracts 目录，查找 .sol 子目录
+            for root, dirs, files in os.walk(artifacts_dir):
+                for file in files:
+                    # 匹配 .json 文件但排除 .dbg.json
+                    if file.endswith('.json') and not file.endswith('.dbg.json'):
+                        json_path = os.path.join(root, file)
+
+                        # 提取合约名称（去掉 .json 后缀）
+                        contract_name = file.replace('.json', '')
+
+                        # 检查是否在 .sol 子目录中（确保是合约文件而不是其他配置文件）
+                        parent_dir = os.path.basename(os.path.dirname(json_path))
+                        if not parent_dir.endswith('.sol'):
+                            continue
+
+                        try:
+                            # 直接用 Python 读取 JSON 并提取 ABI
+                            with open(json_path, 'r', encoding='utf-8') as f:
+                                contract_json = json.load(f)
+
+                            # 检查是否包含 abi 字段
+                            if 'abi' not in contract_json:
+                                self.append_log(f"⚠ 跳过：{contract_name} (不包含 ABI)")
+                                continue
+
+                            # 写入 ABI 文件
+                            abi_filename = f"{contract_name}.abi.json"
+                            abi_output_path = os.path.join(self.project_dir, abi_filename)
+
+                            with open(abi_output_path, 'w', encoding='utf-8') as f:
+                                json.dump(contract_json['abi'], f, indent=2)
+
+                            self.append_log(f"✔ 已提取 ABI：{abi_filename} (来自 {parent_dir}/{file})")
+                            extracted_count += 1
+
+                        except Exception as file_error:
+                            self.append_log(f"⚠ 提取失败：{contract_name} - {str(file_error)}")
+
+            if extracted_count > 0:
+                self.append_log(f"✔ 共成功提取 {extracted_count} 个 ABI 文件")
+                QMessageBox.information(self, "成功", f"成功提取 {extracted_count} 个 ABI 文件")
+            else:
+                self.append_log("⚠ 未找到可提取的合约文件")
+
+        except Exception as e:
+            self.show_error(f"提取 ABI 失败：{str(e)}")
+
+    def generate_go_bindings(self):
+        """生成 Go 绑定代码"""
+        if not self.project_dir:
+            return QMessageBox.warning(self, "错误", "请先选择项目目录")
+
+        # 检查是否有 .abi.json 文件
+        abi_files = [f for f in os.listdir(self.project_dir) if f.endswith('.abi.json')]
+
+        if not abi_files:
+            return QMessageBox.warning(self, "错误", "未找到 .abi.json 文件，请先提取 ABI")
+
+        try:
+            generated_count = 0
+
+            for abi_file in abi_files:
+                # 从文件名提取合约名称（去掉 .abi.json 后缀）
+                match = re.match(r'(.+)\.abi\.json$', abi_file)
+                if not match:
+                    continue
+
+                contract_name = match.group(1)
+                output_file = f"{contract_name}.go"
+
+                # 构建 abigen 命令
+                abigen_cmd = (
+                    f'abigen --abi .{os.sep}{abi_file} '
+                    f'--pkg {contract_name} '
+                    f'--out {output_file}'
+                )
+
+                try:
+                    # 执行 abigen 命令
+                    Utils.run_in_new_console(abigen_cmd, self.project_dir)
+                    self.append_log(f"✔ 已生成 Go 绑定：{output_file}")
+                    generated_count += 1
+                except Exception as e:
+                    self.append_log(f"⚠ 生成 {contract_name} 的 Go 绑定失败：{str(e)}")
+
+            if generated_count > 0:
+                self.append_log(f"✔ 共成功生成 {generated_count} 个 Go 绑定文件（请在新终端中查看）")
+                QMessageBox.information(self, "成功", f"已启动 {generated_count} 个 abigen 命令在新终端中")
+            else:
+                self.append_log("⚠ 未能生成任何 Go 绑定文件")
+
+        except Exception as e:
+            self.show_error(f"生成 Go 绑定失败：{str(e)}")
 
     # ========== 账户相关 ==========
 
